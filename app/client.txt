@@ -1,0 +1,1064 @@
+const boot = JSON.parse(document.getElementById("boot-data").textContent);
+const { PLATFORMS, CHASSIS_MATERIALS, DRIVETRAINS, MOTORS, BATTERIES, TIRES, WHEELS, WINGS, SPRINGS, PAINT_COLORS, ANODIZED_COLORS, PRESET_BUILDS } = boot.catalog;
+
+let config = { ...boot.initialConfig };
+let garage = [...(boot.garage ?? [])];
+
+const esc = (s) => String(s).replace(/[&<>"']/g, (c) => `&#${c.charCodeAt(0)};`);
+
+// ---------- Physics Calculator (client mirror of specs.js) ----------
+function computeTelemetry(cfg) {
+  const p = PLATFORMS[cfg.platform];
+  const ch = CHASSIS_MATERIALS[cfg.chassis];
+  const dr = DRIVETRAINS[cfg.drivetrain];
+  const m = MOTORS[cfg.motor];
+  const bat = BATTERIES[cfg.battery];
+  const tire = TIRES[cfg.tire];
+  const wheel = WHEELS[cfg.wheel];
+  const wing = WINGS[cfg.wing];
+
+  const fdr = (cfg.spur / cfg.pinion) * p.internalRatio;
+  const motorRpm = m.kv * bat.volts;
+  const wheelRpm = motorRpm / fdr;
+  const circumM = (tire.diameterMm / 1000) * Math.PI;
+  const topSpeedKmh = Math.min(138, ((wheelRpm * circumM * 60) / 1000) * dr.eff * p.aeroDrag);
+  const topSpeedMph = topSpeedKmh * 0.621371;
+  const weightG = p.baseWeight + ch.weight + dr.weight + m.weight + bat.weight + tire.weight + (cfg.leds ? 28 : 0);
+  const effectiveWatts = m.watts * (bat.volts / 7.4) * 0.78;
+  const powerToWeight = effectiveWatts / (weightG / 1000);
+  const zeroTo30 = Math.max(1.15, Math.min(9.5, 420 / Math.max(80, powerToWeight * (dr.awd ? 1.18 : 0.92))));
+  const wattHours = (bat.volts * bat.mah) / 1000;
+  const runtimeMin = Math.round((wattHours / Math.max(55, effectiveWatts * 0.28)) * 60);
+  const totalPrice = p.basePrice + ch.price + dr.price + m.price + bat.price + tire.price + wheel.price + wing.price + (cfg.leds ? 24 : 0);
+
+  const warnings = [];
+  if (bat.cells > m.maxCells) warnings.push(`${bat.name} exceeds ${m.name} max rating (${m.maxCells}S) — risk of ESC/motor thermal shutdown.`);
+  if (motorRpm > 56000) warnings.push(`Unloaded motor RPM (${Math.round(motorRpm).toLocaleString()}) exceeds typical 50k–55k rotor limit.`);
+  if (fdr < 5.0 && cfg.platform !== "touring") warnings.push(`Tall gearing (FDR ${fdr.toFixed(2)}) for off-road tires — watch motor temperature.`);
+  if (cfg.platform === "crawler" && topSpeedMph > 22) warnings.push("High wheel speed for a trail crawler — consider 27T brushed or smaller pinion.");
+  if (cfg.platform === "touring" && cfg.rideHeight > 14) warnings.push("High ride height on a touring chassis increases center of gravity and body roll.");
+
+  return {
+    fdr: Number(fdr.toFixed(2)),
+    motorRpm: Math.round(motorRpm),
+    topSpeedMph: Number(topSpeedMph.toFixed(1)),
+    topSpeedKmh: Number(topSpeedKmh.toFixed(1)),
+    zeroTo30: Number(zeroTo30.toFixed(2)),
+    runtimeMin,
+    weightG,
+    powerToWeight: Math.round(powerToWeight),
+    clearanceMm: cfg.rideHeight,
+    wheelbaseMm: p.wheelbase,
+    trackMm: p.track,
+    totalPrice,
+    warnings,
+  };
+}
+
+// ---------- Minimal Zero-Dependency 3D Math & WebGL Renderer ----------
+const M4 = {
+  ident: () => new Float32Array([1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1]),
+  mul(a, b) {
+    const o = new Float32Array(16);
+    for (let c = 0; c < 4; c++) {
+      for (let r = 0; r < 4; r++) {
+        o[c * 4 + r] = a[r] * b[c * 4] + a[4 + r] * b[c * 4 + 1] + a[8 + r] * b[c * 4 + 2] + a[12 + r] * b[c * 4 + 3];
+      }
+    }
+    return o;
+  },
+  perspective(fov, aspect, near, far) {
+    const f = 1 / Math.tan(fov / 2), nf = 1 / (near - far);
+    return new Float32Array([f / aspect,0,0,0, 0,f,0,0, 0,0,(far + near) * nf,-1, 0,0,2 * far * near * nf,0]);
+  },
+  lookAt(eye, target, up) {
+    const sub = (a, b) => [a[0]-b[0], a[1]-b[1], a[2]-b[2]];
+    const norm = (v) => { const l = Math.hypot(v[0], v[1], v[2]) || 1; return [v[0]/l, v[1]/l, v[2]/l]; };
+    const cross = (a, b) => [a[1]*b[2]-a[2]*b[1], a[2]*b[0]-a[0]*b[2], a[0]*b[1]-a[1]*b[0]];
+    const dot = (a, b) => a[0]*b[0] + a[1]*b[1] + a[2]*b[2];
+    const z = norm(sub(eye, target));
+    const x = norm(cross(up, z));
+    const y = cross(z, x);
+    return new Float32Array([
+      x[0], y[0], z[0], 0,
+      x[1], y[1], z[1], 0,
+      x[2], y[2], z[2], 0,
+      -dot(x, eye), -dot(y, eye), -dot(z, eye), 1,
+    ]);
+  },
+  translate(x, y, z) { return new Float32Array([1,0,0,0, 0,1,0,0, 0,0,1,0, x,y,z,1]); },
+  scale(x, y, z) { return new Float32Array([x,0,0,0, 0,y,0,0, 0,0,z,0, 0,0,0,1]); },
+  rotX(a) { const c = Math.cos(a), s = Math.sin(a); return new Float32Array([1,0,0,0, 0,c,s,0, 0,-s,c,0, 0,0,0,1]); },
+  rotY(a) { const c = Math.cos(a), s = Math.sin(a); return new Float32Array([c,0,-s,0, 0,1,0,0, s,0,c,0, 0,0,0,1]); },
+  rotZ(a) { const c = Math.cos(a), s = Math.sin(a); return new Float32Array([c,s,0,0, -s,c,0,0, 0,0,1,0, 0,0,0,1]); },
+};
+
+function makeBoxGeometry() {
+  const pos = [], nor = [];
+  const faces = [
+    { n: [0,0,1],  v: [[-0.5,-0.5,0.5],[0.5,-0.5,0.5],[0.5,0.5,0.5],[-0.5,0.5,0.5]] },
+    { n: [0,0,-1], v: [[0.5,-0.5,-0.5],[-0.5,-0.5,-0.5],[-0.5,0.5,-0.5],[0.5,0.5,-0.5]] },
+    { n: [0,1,0],  v: [[-0.5,0.5,0.5],[0.5,0.5,0.5],[0.5,0.5,-0.5],[-0.5,0.5,-0.5]] },
+    { n: [0,-1,0], v: [[-0.5,-0.5,-0.5],[0.5,-0.5,-0.5],[0.5,-0.5,0.5],[-0.5,-0.5,0.5]] },
+    { n: [1,0,0],  v: [[0.5,-0.5,0.5],[0.5,-0.5,-0.5],[0.5,0.5,-0.5],[0.5,0.5,0.5]] },
+    { n: [-1,0,0], v: [[-0.5,-0.5,-0.5],[-0.5,-0.5,0.5],[-0.5,0.5,0.5],[-0.5,0.5,-0.5]] },
+  ];
+  for (const f of faces) {
+    for (const idx of [0,1,2, 0,2,3]) {
+      pos.push(...f.v[idx]);
+      nor.push(...f.n);
+    }
+  }
+  return { pos: new Float32Array(pos), nor: new Float32Array(nor), count: pos.length / 3 };
+}
+
+function makeCylinderGeometry(segs = 24) {
+  // Cylinder aligned along X axis (ideal for wheels & axles!)
+  const pos = [], nor = [];
+  const pushTri = (a, b, c, na, nb, nc) => {
+    pos.push(...a, ...b, ...c);
+    nor.push(...na, ...nb, ...nc);
+  };
+  for (let i = 0; i < segs; i++) {
+    const a0 = (i / segs) * Math.PI * 2;
+    const a1 = ((i + 1) / segs) * Math.PI * 2;
+    const y0 = Math.cos(a0) * 0.5, z0 = Math.sin(a0) * 0.5;
+    const y1 = Math.cos(a1) * 0.5, z1 = Math.sin(a1) * 0.5;
+    const n0 = [0, Math.cos(a0), Math.sin(a0)];
+    const n1 = [0, Math.cos(a1), Math.sin(a1)];
+    // Side quad
+    pushTri([-0.5, y0, z0], [0.5, y0, z0], [0.5, y1, z1], n0, n0, n1);
+    pushTri([-0.5, y0, z0], [0.5, y1, z1], [-0.5, y1, z1], n0, n1, n1);
+    // Caps
+    pushTri([0.5, 0, 0], [0.5, y1, z1], [0.5, y0, z0], [1,0,0], [1,0,0], [1,0,0]);
+    pushTri([-0.5, 0, 0], [-0.5, y0, z0], [-0.5, y1, z1], [-1,0,0], [-1,0,0], [-1,0,0]);
+  }
+  return { pos: new Float32Array(pos), nor: new Float32Array(nor), count: pos.length / 3 };
+}
+
+function makeWedgeGeometry() {
+  // Sloped hood/windshield prism along Z (+Z is front)
+  const pos = [], nor = [];
+  const addQuad = (a, b, c, d) => {
+    const ux = b[0]-a[0], uy = b[1]-a[1], uz = b[2]-a[2];
+    const vx = c[0]-a[0], vy = c[1]-a[1], vz = c[2]-a[2];
+    let nx = uy*vz - uz*vy, ny = uz*vx - ux*vz, nz = ux*vy - uy*vx;
+    const l = Math.hypot(nx, ny, nz) || 1;
+    nx /= l; ny /= l; nz /= l;
+    for (const p of [a,b,c, a,c,d]) { pos.push(...p); nor.push(nx, ny, nz); }
+  };
+  const addTri = (a, b, c) => {
+    const ux = b[0]-a[0], uy = b[1]-a[1], uz = b[2]-a[2];
+    const vx = c[0]-a[0], vy = c[1]-a[1], vz = c[2]-a[2];
+    let nx = uy*vz - uz*vy, ny = uz*vx - ux*vz, nz = ux*vy - uy*vx;
+    const l = Math.hypot(nx, ny, nz) || 1;
+    nx /= l; ny /= l; nz /= l;
+    for (const p of [a,b,c]) { pos.push(...p); nor.push(nx, ny, nz); }
+  };
+  const fl = [-0.5,-0.5,0.5], fr = [0.5,-0.5,0.5], bl = [-0.5,-0.5,-0.5], br = [0.5,-0.5,-0.5];
+  const tl = [-0.5,0.5,-0.5], tr = [0.5,0.5,-0.5];
+  addQuad(fl, fr, tr, tl); // slope
+  addQuad(bl, br, fr, fl); // bottom
+  addQuad(br, bl, tl, tr); // back
+  addTri(bl, fl, tl);      // left
+  addTri(fr, br, tr);      // right
+  return { pos: new Float32Array(pos), nor: new Float32Array(nor), count: pos.length / 3 };
+}
+
+const canvas = document.getElementById("rc-canvas");
+const gl = canvas.getContext("webgl", { antialias: true, alpha: false });
+
+const camera = {
+  yaw: 0.68,
+  pitch: 0.34,
+  dist: 5.4,
+  targetYaw: 0.68,
+  targetPitch: 0.34,
+  targetDist: 5.4,
+  autoOrbit: true,
+};
+
+const bench = {
+  steerDeg: 0,
+  throttle: 20,
+  wheelSpin: 0,
+  dropY: 0,
+  dropVel: 0,
+};
+
+const CAM_PRESETS = {
+  studio: { yaw: 0.68, pitch: 0.34, dist: 5.4 },
+  side:   { yaw: Math.PI * 0.5, pitch: 0.14, dist: 5.1 },
+  top:    { yaw: 0.02, pitch: 1.38, dist: 5.8 },
+  front:  { yaw: 0.0, pitch: 0.2, dist: 4.9 },
+  low:    { yaw: 0.54, pitch: 0.09, dist: 4.25 },
+};
+
+let prog, loc, meshes;
+
+function initWebGL() {
+  if (!gl) return false;
+  const vs = `
+    attribute vec3 aPos;
+    attribute vec3 aNor;
+    uniform mat4 uMVP;
+    uniform mat4 uModel;
+    varying vec3 vNor;
+    varying vec3 vWorld;
+    void main() {
+      vec4 w = uModel * vec4(aPos, 1.0);
+      vWorld = w.xyz;
+      vNor = normalize(mat3(uModel) * aNor);
+      gl_Position = uMVP * vec4(aPos, 1.0);
+    }
+  `;
+  const fs = `
+    precision mediump float;
+    varying vec3 vNor;
+    varying vec3 vWorld;
+    uniform vec3 uColor;
+    uniform float uSpec;
+    uniform float uAlpha;
+    uniform float uEmit;
+    uniform vec3 uEye;
+    void main() {
+      vec3 N = normalize(vNor);
+      vec3 V = normalize(uEye - vWorld);
+      vec3 L1 = normalize(vec3(4.2, 6.8, 5.2));
+      vec3 L2 = normalize(vec3(-5.0, 3.2, -4.0));
+      float d1 = max(dot(N, L1), 0.0);
+      float d2 = max(dot(N, L2), 0.0) * 0.35;
+      float hemi = 0.24 + 0.18 * (N.y * 0.5 + 0.5);
+      vec3 H1 = normalize(L1 + V);
+      float sp = pow(max(dot(N, H1), 0.0), mix(14.0, 68.0, uSpec)) * (0.2 + 0.85 * uSpec);
+      float rim = pow(1.0 - max(dot(N, V), 0.0), 3.0) * (0.14 + 0.22 * uSpec);
+      vec3 col = uColor * (hemi + d1 * 0.82 + d2) + vec3(1.0, 0.98, 0.95) * sp + vec3(0.42, 0.62, 0.92) * rim;
+      col += uColor * uEmit;
+      gl_FragColor = vec4(col, uAlpha);
+    }
+  `;
+  const compile = (type, src) => {
+    const s = gl.createShader(type);
+    gl.shaderSource(s, src);
+    gl.compileShader(s);
+    return s;
+  };
+  prog = gl.createProgram();
+  gl.attachShader(prog, compile(gl.VERTEX_SHADER, vs));
+  gl.attachShader(prog, compile(gl.FRAGMENT_SHADER, fs));
+  gl.linkProgram(prog);
+  gl.useProgram(prog);
+
+  loc = {
+    aPos: gl.getAttribLocation(prog, "aPos"),
+    aNor: gl.getAttribLocation(prog, "aNor"),
+    uMVP: gl.getUniformLocation(prog, "uMVP"),
+    uModel: gl.getUniformLocation(prog, "uModel"),
+    uColor: gl.getUniformLocation(prog, "uColor"),
+    uSpec: gl.getUniformLocation(prog, "uSpec"),
+    uAlpha: gl.getUniformLocation(prog, "uAlpha"),
+    uEmit: gl.getUniformLocation(prog, "uEmit"),
+    uEye: gl.getUniformLocation(prog, "uEye"),
+  };
+
+  const upload = (g) => {
+    const pb = gl.createBuffer();
+    gl.bindBuffer(gl.ARRAY_BUFFER, pb);
+    gl.bufferData(gl.ARRAY_BUFFER, g.pos, gl.STATIC_DRAW);
+    const nb = gl.createBuffer();
+    gl.bindBuffer(gl.ARRAY_BUFFER, nb);
+    gl.bufferData(gl.ARRAY_BUFFER, g.nor, gl.STATIC_DRAW);
+    return { pb, nb, count: g.count };
+  };
+
+  meshes = {
+    box: upload(makeBoxGeometry()),
+    cyl: upload(makeCylinderGeometry(24)),
+    wedge: upload(makeWedgeGeometry()),
+  };
+  return true;
+}
+
+const hasGL = initWebGL();
+
+function drawPart(mesh, modelMat, vp, eye, color, spec = 0.3, alpha = 1.0, emit = 0.0) {
+  gl.bindBuffer(gl.ARRAY_BUFFER, mesh.pb);
+  gl.enableVertexAttribArray(loc.aPos);
+  gl.vertexAttribPointer(loc.aPos, 3, gl.FLOAT, false, 0, 0);
+
+  gl.bindBuffer(gl.ARRAY_BUFFER, mesh.nb);
+  gl.enableVertexAttribArray(loc.aNor);
+  gl.vertexAttribPointer(loc.aNor, 3, gl.FLOAT, false, 0, 0);
+
+  const mvp = M4.mul(vp, modelMat);
+  gl.uniformMatrix4fv(loc.uMVP, false, mvp);
+  gl.uniformMatrix4fv(loc.uModel, false, modelMat);
+  gl.uniform3fv(loc.uColor, color);
+  gl.uniform1f(loc.uSpec, spec);
+  gl.uniform1f(loc.uAlpha, alpha);
+  gl.uniform1f(loc.uEmit, emit);
+  gl.uniform3fv(loc.uEye, eye);
+  gl.drawArrays(gl.TRIANGLES, 0, mesh.count);
+}
+
+function buildMatrix(tx, ty, tz, sx, sy, sz, rx = 0, ry = 0, rz = 0) {
+  let m = M4.translate(tx, ty, tz);
+  if (ry) m = M4.mul(m, M4.rotY(ry));
+  if (rx) m = M4.mul(m, M4.rotX(rx));
+  if (rz) m = M4.mul(m, M4.rotZ(rz));
+  return M4.mul(m, M4.scale(sx, sy, sz));
+}
+
+function render3D(now) {
+  const dpr = Math.min(2, window.devicePixelRatio || 1);
+  const w = Math.max(300, Math.floor(canvas.clientWidth * dpr));
+  const h = Math.max(240, Math.floor(canvas.clientHeight * dpr));
+  if (canvas.width !== w || canvas.height !== h) {
+    canvas.width = w;
+    canvas.height = h;
+  }
+
+  // Smooth camera + bench physics
+  if (camera.autoOrbit && !dragState) camera.targetYaw += 0.0032;
+  camera.yaw += (camera.targetYaw - camera.yaw) * 0.1;
+  camera.pitch += (camera.targetPitch - camera.pitch) * 0.1;
+  camera.dist += (camera.targetDist - camera.dist) * 0.1;
+
+  // Suspension drop test harmonic spring
+  const spr = SPRINGS[config.spring];
+  const k = 0.095 * spr.stiffness;
+  const damp = 1 - spr.damping * 0.18;
+  bench.dropVel = (bench.dropVel - bench.dropY * k) * damp;
+  bench.dropY += bench.dropVel;
+  if (Math.abs(bench.dropY) < 0.0005 && Math.abs(bench.dropVel) < 0.0005) {
+    bench.dropY = 0;
+    bench.dropVel = 0;
+  }
+
+  // Wheel spin speed proportional to throttle & calculated top speed
+  const tel = computeTelemetry(config);
+  bench.wheelSpin += (bench.throttle / 100) * (tel.topSpeedMph / 35) * 0.22;
+
+  if (!hasGL) {
+    renderFallback2D();
+    requestAnimationFrame(render3D);
+    return;
+  }
+
+  gl.viewport(0, 0, w, h);
+  gl.clearColor(0.067, 0.09, 0.135, 1.0);
+  gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
+  gl.enable(gl.DEPTH_TEST);
+  gl.enable(gl.BLEND);
+  gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
+
+  const eye = [
+    Math.sin(camera.yaw) * Math.cos(camera.pitch) * camera.dist,
+    Math.sin(camera.pitch) * camera.dist + 0.55,
+    Math.cos(camera.yaw) * Math.cos(camera.pitch) * camera.dist,
+  ];
+  const proj = M4.perspective(0.68, w / h, 0.1, 60);
+  const view = M4.lookAt(eye, [0, 0.42, 0], [0, 1, 0]);
+  const vp = M4.mul(proj, view);
+
+  const p = PLATFORMS[config.platform];
+  const ch = CHASSIS_MATERIALS[config.chassis];
+  const dr = DRIVETRAINS[config.drivetrain];
+  const m = MOTORS[config.motor];
+  const bat = BATTERIES[config.battery];
+  const tire = TIRES[config.tire];
+  const paintObj = PAINT_COLORS.find((c) => c.id === config.paint) ?? PAINT_COLORS[0];
+  const anoObj = ANODIZED_COLORS.find((c) => c.id === config.anodized) ?? ANODIZED_COLORS[0];
+
+  // Scale 100mm = 1.0 world unit (so 1/10 scale ~3.0 units long)
+  const wb = p.wheelbase / 100;
+  const halfWb = wb * 0.5;
+  const halfTrack = (p.track / 100) * 0.5;
+  const tireR = (tire.diameterMm / 100) * 0.5;
+  const tireW = tire.widthMm / 100;
+  const frontTireW = config.platform === "buggy" ? tireW * 0.66 : tireW;
+  const rideY = Math.max(0.05, (config.rideHeight / 100) + bench.dropY);
+  const chassisY = Math.max(tireR * 0.42, rideY + 0.12);
+  const deckW = config.platform === "touring" ? 0.94 : config.platform === "buggy" ? 0.86 : 1.06;
+  const deckL = wb + 0.58;
+
+  const paintSpec = config.finish === "gloss" ? 0.9 : config.finish === "metallic" ? 0.72 : 0.18;
+  const paintRgb = paintObj.rgb;
+  const accentRgb = anoObj.rgb;
+  const stripeRgb = paintObj.id === "pearl-white" ? [0.14, 0.18, 0.24] : [0.95, 0.96, 0.98];
+
+  const opaqueQueue = [];
+  const transQueue = [];
+  const add = (mesh, mat, color, spec, alpha = 1, emit = 0) => {
+    const item = { mesh, mat, color, spec, alpha, emit };
+    if (alpha < 0.99) transQueue.push(item);
+    else opaqueQueue.push(item);
+  };
+
+  // Studio turntable & 1/10 scale measurement grid
+  add(meshes.cyl, M4.mul(M4.translate(0, -0.055, 0), M4.mul(M4.rotZ(Math.PI / 2), M4.scale(0.09, 5.4, 5.4))), [0.12, 0.16, 0.22], 0.22);
+  add(meshes.cyl, M4.mul(M4.translate(0, -0.008, 0), M4.mul(M4.rotZ(Math.PI / 2), M4.scale(0.014, 4.95, 4.95))), [0.16, 0.21, 0.29], 0.35);
+  // Reference scale ruler bars on turntable
+  for (let i = -2; i <= 2; i++) {
+    add(meshes.box, buildMatrix(i * 0.85, 0.001, 0, 0.015, 0.004, 4.2), [0.24, 0.31, 0.42], 0.1);
+    add(meshes.box, buildMatrix(0, 0.001, i * 0.85, 4.2, 0.004, 0.015), [0.24, 0.31, 0.42], 0.1);
+  }
+  // Soft contact shadow under car
+  add(meshes.box, buildMatrix(0, 0.004, 0, halfTrack * 2.05, 0.005, deckL * 1.08), [0.03, 0.04, 0.06], 0.0, 0.55);
+
+  // ---------- CHASSIS & INTERNAL 1/10 MECHANICS ----------
+  // Main Lower Deck
+  add(meshes.box, buildMatrix(0, chassisY, 0, deckW, 0.06, deckL), ch.color, ch.spec);
+  // Side nerf rails / mud guards
+  add(meshes.box, buildMatrix(-deckW * 0.54, chassisY + 0.04, 0, 0.08, 0.1, deckL * 0.66), ch.color, ch.spec * 0.8);
+  add(meshes.box, buildMatrix(deckW * 0.54, chassisY + 0.04, 0, 0.08, 0.1, deckL * 0.66), ch.color, ch.spec * 0.8);
+  // Carbon Upper Top Deck
+  add(meshes.box, buildMatrix(0, chassisY + 0.24, -0.04, 0.26, 0.03, deckL * 0.72), [0.11, 0.12, 0.14], 0.55);
+
+  // Front & Rear Bulkheads + Shock Towers
+  for (const zSign of [1, -1]) {
+    const zPos = zSign * halfWb;
+    add(meshes.box, buildMatrix(0, chassisY + 0.15, zPos, 0.46, 0.26, 0.28), [0.15, 0.16, 0.19], 0.3);
+    // Anodized Shock Tower
+    const towerH = config.platform === "touring" ? 0.36 : 0.52;
+    add(meshes.box, buildMatrix(0, chassisY + towerH * 0.5 + 0.08, zPos - zSign * 0.06, 0.68, towerH, 0.045), accentRgb, 0.82);
+
+    // Bumpers
+    if (zSign === 1) {
+      const bumpW = config.platform === "sct" ? halfTrack * 1.95 : config.platform === "touring" ? halfTrack * 1.8 : 0.72;
+      add(meshes.box, buildMatrix(0, chassisY + 0.05, halfWb + 0.36, bumpW, 0.08, 0.22), [0.12, 0.13, 0.15], 0.25);
+    } else if (config.platform === "sct" || config.platform === "crawler") {
+      add(meshes.box, buildMatrix(0, chassisY + 0.06, -halfWb - 0.36, halfTrack * 1.75, 0.09, 0.18), [0.12, 0.13, 0.15], 0.25);
+    }
+
+    // Left & Right Suspension Wishbones + Coilover Shocks
+    for (const xSign of [-1, 1]) {
+      const wheelCenterY = tireR;
+      const innerY = chassisY + 0.06;
+      const armSpan = halfTrack - 0.24;
+      const dy = wheelCenterY - innerY;
+      const armAngle = Math.atan2(dy, armSpan) * xSign;
+      // Lower A-Arm
+      add(meshes.box, buildMatrix(xSign * (0.2 + armSpan * 0.5), (innerY + wheelCenterY) * 0.5, zPos, armSpan, 0.045, 0.18, 0, 0, armAngle), [0.16, 0.17, 0.2], 0.25);
+      // Upper camber link
+      add(meshes.box, buildMatrix(xSign * (0.22 + armSpan * 0.45), (innerY + wheelCenterY) * 0.5 + 0.11, zPos, armSpan * 0.9, 0.025, 0.035, 0, 0, armAngle * 0.8), accentRgb, 0.7);
+      // Oil-filled Coilover Shock (body + spring!)
+      const topX = xSign * 0.27;
+      const topY = chassisY + towerH + 0.02;
+      const botX = xSign * (halfTrack - 0.28);
+      const botY = wheelCenterY + 0.04;
+      const shockLen = Math.hypot(botX - topX, botY - topY);
+      const shockTilt = Math.atan2(botX - topX, topY - botY);
+      add(meshes.cyl, buildMatrix((topX + botX) * 0.5, (topY + botY) * 0.5, zPos - zSign * 0.06, shockLen, 0.075, 0.075, 0, 0, Math.PI / 2 - shockTilt), spr.color, 0.55);
+      add(meshes.cyl, buildMatrix(topX + (botX - topX) * 0.2, topY + (botY - topY) * 0.2, zPos - zSign * 0.06, shockLen * 0.36, 0.088, 0.088, 0, 0, Math.PI / 2 - shockTilt), accentRgb, 0.88);
+    }
+  }
+
+  // Center Driveshaft (4WD only!)
+  if (dr.awd) {
+    add(meshes.cyl, buildMatrix(0, chassisY + 0.14, 0, 0.06, 0.06, wb * 0.92, 0, Math.PI / 2, 0), accentRgb, 0.88);
+  }
+
+  // Spur Gear & Pinion Housing
+  add(meshes.cyl, buildMatrix(0.08, chassisY + 0.18, -0.34, 0.045, 0.34 * (config.spur / 80), 0.34 * (config.spur / 80)), [0.22, 0.24, 0.27], 0.4);
+  add(meshes.cyl, buildMatrix(0.14, chassisY + 0.18, -0.17, 0.05, 0.16 * (config.pinion / 22), 0.16 * (config.pinion / 22)), [0.78, 0.65, 0.28], 0.85);
+
+  // Brushless / Brushed Motor Can
+  add(meshes.cyl, buildMatrix(0.26, chassisY + 0.2, -0.34, 0.48 * m.len, 0.33, 0.33, 0, Math.PI / 2, 0), m.color, 0.86);
+  // Motor cooling endbell
+  add(meshes.cyl, buildMatrix(0.26, chassisY + 0.2, -0.34 + 0.26 * m.len, 0.05, 0.34, 0.34, 0, Math.PI / 2, 0), accentRgb, 0.9);
+
+  // ESC + Cooling Fan
+  add(meshes.box, buildMatrix(0.24, chassisY + 0.15, 0.24, 0.3, 0.18, 0.34), [0.12, 0.13, 0.16], 0.45);
+  add(meshes.box, buildMatrix(0.24, chassisY + 0.25, 0.24, 0.26, 0.04, 0.26), accentRgb, 0.78);
+
+  // Steering Servo
+  add(meshes.box, buildMatrix(0.18, chassisY + 0.16, halfWb - 0.42, 0.2, 0.22, 0.36), [0.14, 0.16, 0.22], 0.4);
+
+  // LiPo / NiMH Battery Pack (left side of chassis)
+  add(meshes.box, buildMatrix(-0.24, chassisY + 0.08 + 0.12 * bat.height, -0.05, 0.36, 0.22 * bat.height, 1.24), [0.1, 0.12, 0.15], 0.5);
+  add(meshes.box, buildMatrix(-0.24, chassisY + 0.08 + 0.23 * bat.height, -0.05, 0.37, 0.025, 0.12), accentRgb, 0.8);
+  add(meshes.box, buildMatrix(-0.24, chassisY + 0.08 + 0.23 * bat.height, 0.32, 0.37, 0.025, 0.12), accentRgb, 0.8);
+
+  // ---------- 4 WHEELS, TIRES, CAMBER & STEERING ----------
+  const camberRad = (config.camber * Math.PI) / 180;
+  const steerRad = (bench.steerDeg * Math.PI) / 180;
+  const corners = [
+    { x: -halfTrack, z: halfWb, isFront: true, xSign: -1 },
+    { x: halfTrack,  z: halfWb, isFront: true, xSign: 1 },
+    { x: -halfTrack, z: -halfWb, isFront: false, xSign: -1 },
+    { x: halfTrack,  z: -halfWb, isFront: false, xSign: 1 },
+  ];
+
+  for (const c of corners) {
+    const wWidth = c.isFront ? frontTireW : tireW;
+    const spin = (dr.awd || !c.isFront) ? bench.wheelSpin : bench.wheelSpin * 0.92;
+    let wm = M4.translate(c.x, tireR, c.z);
+    if (c.isFront) wm = M4.mul(wm, M4.rotY(steerRad));
+    wm = M4.mul(wm, M4.rotZ(camberRad * c.xSign));
+    wm = M4.mul(wm, M4.rotX(spin));
+
+    // Rubber tire carcass
+    add(meshes.cyl, M4.mul(wm, M4.scale(wWidth, tireR * 2, tireR * 2)), [0.1, 0.11, 0.12], 0.12);
+    // Rim face
+    const rimCol = config.wheel === "beadlock" ? [0.22, 0.24, 0.28] : config.wheel === "dish" ? [0.92, 0.93, 0.95] : [0.76, 0.79, 0.84];
+    add(meshes.cyl, M4.mul(wm, M4.scale(wWidth * 1.03, tireR * 1.24, tireR * 1.24)), rimCol, 0.75);
+    // Anodized Beadlock Ring or Hex Hub Nut
+    if (config.wheel === "beadlock") {
+      add(meshes.cyl, M4.mul(wm, M4.scale(wWidth * 1.06, tireR * 1.32, tireR * 1.32)), accentRgb, 0.85);
+      add(meshes.cyl, M4.mul(wm, M4.scale(wWidth * 1.08, tireR * 1.02, tireR * 1.02)), [0.16, 0.18, 0.22], 0.5);
+    }
+    // Spokes so spin is visibly readable!
+    const spokeCount = config.wheel === "mesh" ? 5 : config.wheel === "dish" ? 1 : 3;
+    for (let s = 0; s < spokeCount; s++) {
+      const ang = (s / spokeCount) * Math.PI;
+      add(meshes.box, M4.mul(wm, M4.mul(M4.rotX(ang), M4.scale(wWidth * 1.08, tireR * 1.15, 0.055))), config.wheel === "dish" ? accentRgb : [0.16, 0.18, 0.22], 0.6);
+    }
+    // Anodized Wheel Hex Nut
+    add(meshes.cyl, M4.mul(wm, M4.scale(wWidth * 1.13, 0.14, 0.14)), accentRgb, 0.92);
+
+    // Tire tread lugs for off-road compounds
+    if (config.tire === "mud-crawler" || config.tire === "all-terrain" || config.tire === "pin-spike") {
+      const lugCount = config.tire === "mud-crawler" ? 10 : 12;
+      const lugH = config.tire === "mud-crawler" ? 0.06 : 0.032;
+      for (let t = 0; t < lugCount; t++) {
+        const a = (t / lugCount) * Math.PI * 2;
+        const lm = M4.mul(wm, M4.mul(M4.rotX(a), M4.translate(0, tireR + lugH * 0.25, 0)));
+        add(meshes.box, M4.mul(lm, M4.scale(wWidth * 0.88, lugH, 0.075)), [0.08, 0.085, 0.095], 0.08);
+      }
+    }
+  }
+
+  // ---------- LEXAN POLYCARBONATE BODY SHELL ----------
+  if (config.bodyMode !== "off") {
+    const bodyAlpha = config.bodyMode === "ghost" ? 0.34 : 1.0;
+    const glassCol = [0.08, 0.12, 0.18];
+    const bodyBaseY = chassisY + 0.16;
+
+    if (config.platform === "touring") {
+      const bw = halfTrack * 2.02;
+      const bl = deckL + 0.44;
+      // Lower sculpted body & fenders
+      add(meshes.box, buildMatrix(0, bodyBaseY + 0.18, 0, bw, 0.34, bl), paintRgb, paintSpec, bodyAlpha);
+      // Hood (possibly carbon hood livery)
+      const hoodCol = config.livery === "hood" ? [0.11, 0.12, 0.14] : paintRgb;
+      add(meshes.wedge, buildMatrix(0, bodyBaseY + 0.39, bl * 0.28, bw * 0.92, 0.16, bl * 0.36), hoodCol, paintSpec, bodyAlpha);
+      // Cabin Greenhouse
+      const roofCol = config.livery === "two-tone" ? stripeRgb : paintRgb;
+      add(meshes.box, buildMatrix(0, bodyBaseY + 0.56, -0.18, bw * 0.78, 0.36, bl * 0.38), roofCol, paintSpec, bodyAlpha);
+      // Front Windshield & Rear Glass
+      add(meshes.wedge, buildMatrix(0, bodyBaseY + 0.54, 0.56, bw * 0.76, 0.33, 0.52), glassCol, 0.92, bodyAlpha);
+      add(meshes.wedge, buildMatrix(0, bodyBaseY + 0.54, -0.92, bw * 0.76, 0.32, 0.52, 0, Math.PI, 0), glassCol, 0.92, bodyAlpha);
+      // Side Windows
+      add(meshes.box, buildMatrix(0, bodyBaseY + 0.56, -0.18, bw * 0.8, 0.22, bl * 0.32), glassCol, 0.92, bodyAlpha);
+      // Racing Stripes
+      if (config.livery === "stripes") {
+        add(meshes.box, buildMatrix(-0.14, bodyBaseY + 0.75, -0.18, 0.12, 0.015, bl * 0.39), stripeRgb, 0.6, bodyAlpha);
+        add(meshes.box, buildMatrix(0.14, bodyBaseY + 0.75, -0.18, 0.12, 0.015, bl * 0.39), stripeRgb, 0.6, bodyAlpha);
+        add(meshes.box, buildMatrix(-0.14, bodyBaseY + 0.36, bl * 0.36, 0.12, 0.015, bl * 0.22), stripeRgb, 0.6, bodyAlpha);
+        add(meshes.box, buildMatrix(0.14, bodyBaseY + 0.36, bl * 0.36, 0.12, 0.015, bl * 0.22), stripeRgb, 0.6, bodyAlpha);
+      }
+      // Front carbon splitter
+      add(meshes.box, buildMatrix(0, bodyBaseY + 0.01, bl * 0.52, bw * 1.02, 0.04, 0.22), [0.1, 0.11, 0.13], 0.6, bodyAlpha);
+    } else if (config.platform === "buggy") {
+      // Narrow sleek open-wheel race buggy shell
+      add(meshes.box, buildMatrix(0, bodyBaseY + 0.16, -0.12, 0.92, 0.28, 1.95), paintRgb, paintSpec, bodyAlpha);
+      add(meshes.wedge, buildMatrix(0, bodyBaseY + 0.2, 1.12, 0.54, 0.26, 0.95), config.livery === "hood" ? [0.12, 0.13, 0.15] : paintRgb, paintSpec, bodyAlpha);
+      // Forward-cab race cockpit
+      add(meshes.box, buildMatrix(0, bodyBaseY + 0.44, 0.05, 0.66, 0.32, 0.92), config.livery === "two-tone" ? stripeRgb : paintRgb, paintSpec, bodyAlpha);
+      add(meshes.wedge, buildMatrix(0, bodyBaseY + 0.42, 0.74, 0.62, 0.28, 0.48), glassCol, 0.9, bodyAlpha);
+      if (config.livery === "stripes") {
+        add(meshes.box, buildMatrix(0, bodyBaseY + 0.61, 0.05, 0.18, 0.016, 0.94), stripeRgb, 0.6, bodyAlpha);
+      }
+    } else if (config.platform === "sct") {
+      const bw = halfTrack * 2.04;
+      const bl = deckL + 0.58;
+      // Full-fender short course stadium truck
+      add(meshes.box, buildMatrix(0, bodyBaseY + 0.24, 0, bw, 0.44, bl), paintRgb, paintSpec, bodyAlpha);
+      add(meshes.box, buildMatrix(0, bodyBaseY + 0.64, 0.22, bw * 0.76, 0.42, 1.25), config.livery === "two-tone" ? stripeRgb : paintRgb, paintSpec, bodyAlpha);
+      add(meshes.wedge, buildMatrix(0, bodyBaseY + 0.62, 1.05, bw * 0.74, 0.38, 0.44), glassCol, 0.9, bodyAlpha);
+      add(meshes.box, buildMatrix(0, bodyBaseY + 0.64, 0.22, bw * 0.78, 0.24, 0.95), glassCol, 0.9, bodyAlpha);
+      // Recessed rear bed + number plates
+      add(meshes.box, buildMatrix(0, bodyBaseY + 0.47, -1.05, bw * 0.76, 0.05, 1.35), [0.12, 0.13, 0.15], 0.2, bodyAlpha);
+      if (config.livery === "stripes") {
+        add(meshes.box, buildMatrix(-0.18, bodyBaseY + 0.86, 0.22, 0.14, 0.018, 1.26), stripeRgb, 0.6, bodyAlpha);
+        add(meshes.box, buildMatrix(0.18, bodyBaseY + 0.86, 0.22, 0.14, 0.018, 1.26), stripeRgb, 0.6, bodyAlpha);
+      }
+    } else {
+      // Scale Trail Crawler SUV
+      const bw = halfTrack * 1.72;
+      const bl = deckL + 0.36;
+      add(meshes.box, buildMatrix(0, bodyBaseY + 0.26, 0, bw, 0.46, bl), paintRgb, paintSpec, bodyAlpha);
+      // Hood
+      if (config.livery === "hood") {
+        add(meshes.box, buildMatrix(0, bodyBaseY + 0.5, bl * 0.28, bw * 0.84, 0.03, 0.95), [0.12, 0.13, 0.15], 0.25, bodyAlpha);
+      }
+      // Tall overland cabin
+      add(meshes.box, buildMatrix(0, bodyBaseY + 0.74, -0.34, bw * 0.88, 0.56, bl * 0.66), config.livery === "two-tone" ? stripeRgb : paintRgb, paintSpec, bodyAlpha);
+      add(meshes.box, buildMatrix(0, bodyBaseY + 0.74, -0.34, bw * 0.9, 0.34, bl * 0.56), glassCol, 0.88, bodyAlpha);
+      add(meshes.box, buildMatrix(0, bodyBaseY + 0.74, bl * 0.32 - 0.33, bw * 0.78, 0.34, 0.06), glassCol, 0.88, bodyAlpha);
+      // Fender flares
+      for (const xSign of [-1, 1]) {
+        add(meshes.box, buildMatrix(xSign * (bw * 0.52), bodyBaseY + 0.14, halfWb, 0.12, 0.22, 0.98), [0.1, 0.11, 0.13], 0.2, bodyAlpha);
+        add(meshes.box, buildMatrix(xSign * (bw * 0.52), bodyBaseY + 0.14, -halfWb, 0.12, 0.22, 0.98), [0.1, 0.11, 0.13], 0.2, bodyAlpha);
+      }
+      if (config.livery === "stripes") {
+        add(meshes.box, buildMatrix(0, bodyBaseY + 0.26, 0, bw * 1.01, 0.12, bl * 0.98), stripeRgb, 0.4, bodyAlpha);
+      }
+    }
+
+    // LED Headlights & Taillights
+    const zFront = (config.platform === "touring" ? deckL + 0.44 : config.platform === "sct" ? deckL + 0.58 : config.platform === "crawler" ? deckL + 0.36 : 2.9) * 0.5;
+    const zRear = -zFront;
+    const lightX = config.platform === "buggy" ? 0.22 : halfTrack * 0.62;
+    const lightY = bodyBaseY + 0.22;
+    const headCol = config.leds ? [0.96, 0.98, 1.0] : [0.45, 0.48, 0.54];
+    const tailCol = config.leds ? [1.0, 0.14, 0.12] : [0.42, 0.12, 0.12];
+    const headEmit = config.leds ? 0.85 : 0.0;
+    const tailEmit = config.leds ? 0.75 : 0.0;
+    for (const s of [-1, 1]) {
+      add(meshes.box, buildMatrix(s * lightX, lightY, zFront + 0.01, 0.28, 0.11, 0.05), headCol, 0.9, 1, headEmit);
+      add(meshes.box, buildMatrix(s * lightX, lightY, zRear - 0.01, 0.3, 0.1, 0.05), tailCol, 0.8, 1, tailEmit);
+    }
+  }
+
+  // ---------- AERO WING / ROOF RACK ----------
+  if (config.wing === "gt-wing") {
+    const wy = chassisY + (config.platform === "touring" ? 0.88 : 0.98);
+    const wz = -halfWb - 0.42;
+    add(meshes.box, buildMatrix(-0.42, wy - 0.2, wz, 0.04, 0.38, 0.14), accentRgb, 0.85);
+    add(meshes.box, buildMatrix(0.42, wy - 0.2, wz, 0.04, 0.38, 0.14), accentRgb, 0.85);
+    add(meshes.box, buildMatrix(0, wy, wz, 1.72, 0.045, 0.32, 0.16, 0, 0), [0.1, 0.11, 0.13], 0.72);
+    add(meshes.box, buildMatrix(-0.87, wy + 0.02, wz, 0.04, 0.24, 0.38), paintRgb, paintSpec);
+    add(meshes.box, buildMatrix(0.87, wy + 0.02, wz, 0.04, 0.24, 0.38), paintRgb, paintSpec);
+  } else if (config.wing === "buggy-wing") {
+    const wy = chassisY + 0.86;
+    const wz = -halfWb - 0.28;
+    add(meshes.box, buildMatrix(-0.24, wy - 0.22, wz + 0.08, 0.05, 0.38, 0.12), [0.16, 0.17, 0.2], 0.3);
+    add(meshes.box, buildMatrix(0.24, wy - 0.22, wz + 0.08, 0.05, 0.38, 0.12), [0.16, 0.17, 0.2], 0.3);
+    add(meshes.box, buildMatrix(0, wy, wz, 1.38, 0.05, 0.44, 0.28, 0, 0), paintRgb, paintSpec);
+    add(meshes.box, buildMatrix(-0.7, wy + 0.05, wz, 0.04, 0.34, 0.48), stripeRgb, 0.5);
+    add(meshes.box, buildMatrix(0.7, wy + 0.05, wz, 0.04, 0.34, 0.48), stripeRgb, 0.5);
+  } else if (config.wing === "roof-rack") {
+    const ry = chassisY + (config.platform === "crawler" ? 1.24 : 0.96);
+    const rz = -0.32;
+    add(meshes.box, buildMatrix(0, ry, rz, 1.34, 0.05, 1.56), [0.12, 0.13, 0.15], 0.4);
+    add(meshes.box, buildMatrix(-0.65, ry + 0.07, rz, 0.05, 0.12, 1.56), [0.15, 0.16, 0.18], 0.4);
+    add(meshes.box, buildMatrix(0.65, ry + 0.07, rz, 0.05, 0.12, 1.56), [0.15, 0.16, 0.18], 0.4);
+    // Roof LED light bar
+    add(meshes.box, buildMatrix(0, ry + 0.07, rz + 0.78, 1.18, 0.09, 0.09), config.leds ? [1, 0.97, 0.85] : [0.35, 0.38, 0.42], 0.8, 1, config.leds ? 0.9 : 0);
+  }
+
+  for (const item of opaqueQueue) drawPart(item.mesh, item.mat, vp, eye, item.color, item.spec, item.alpha, item.emit);
+  gl.depthMask(false);
+  for (const item of transQueue) drawPart(item.mesh, item.mat, vp, eye, item.color, item.spec, item.alpha, item.emit);
+  gl.depthMask(true);
+
+  requestAnimationFrame(render3D);
+}
+
+function renderFallback2D() {
+  const ctx = canvas.getContext("2d");
+  if (!ctx) return;
+  const w = canvas.width, h = canvas.height;
+  ctx.fillStyle = "#111722";
+  ctx.fillRect(0, 0, w, h);
+  const paint = (PAINT_COLORS.find((c) => c.id === config.paint) ?? PAINT_COLORS[0]).hex;
+  ctx.fillStyle = paint;
+  ctx.fillRect(w * 0.25, h * 0.45, w * 0.5, h * 0.16);
+  ctx.fillStyle = "#0f172a";
+  ctx.beginPath();
+  ctx.arc(w * 0.34, h * 0.64, 48, 0, Math.PI * 2);
+  ctx.arc(w * 0.66, h * 0.64, 48, 0, Math.PI * 2);
+  ctx.fill();
+  ctx.fillStyle = "#f1f5f9";
+  ctx.font = "600 18px system-ui";
+  ctx.fillText(`1/10 ${PLATFORMS[config.platform].name} (2D fallback)`, 24, 36);
+}
+
+// Orbit drag & zoom controls
+let dragState = null;
+canvas.addEventListener("pointerdown", (e) => {
+  dragState = { x: e.clientX, y: e.clientY, yaw: camera.targetYaw, pitch: camera.targetPitch };
+  camera.autoOrbit = false;
+  document.getElementById("spin-toggle-btn").textContent = "Auto-Orbit: Off";
+  canvas.classList.add("dragging");
+  canvas.setPointerCapture(e.pointerId);
+});
+canvas.addEventListener("pointermove", (e) => {
+  if (!dragState) return;
+  camera.targetYaw = dragState.yaw - (e.clientX - dragState.x) * 0.008;
+  camera.targetPitch = Math.max(0.06, Math.min(1.42, dragState.pitch + (e.clientY - dragState.y) * 0.006));
+});
+const endDrag = () => { dragState = null; canvas.classList.remove("dragging"); };
+canvas.addEventListener("pointerup", endDrag);
+canvas.addEventListener("pointercancel", endDrag);
+canvas.addEventListener("wheel", (e) => {
+  e.preventDefault();
+  camera.targetDist = Math.max(3.2, Math.min(8.4, camera.targetDist + e.deltaY * 0.004));
+}, { passive: false });
+
+// Camera & Body mode HUD buttons
+document.querySelectorAll("[data-cam]").forEach((btn) => {
+  btn.addEventListener("click", () => {
+    const p = CAM_PRESETS[btn.dataset.cam];
+    camera.targetYaw = p.yaw;
+    camera.targetPitch = p.pitch;
+    camera.targetDist = p.dist;
+    camera.autoOrbit = false;
+    document.getElementById("spin-toggle-btn").textContent = "Auto-Orbit: Off";
+    document.querySelectorAll("[data-cam]").forEach((b) => b.classList.toggle("active", b === btn));
+  });
+});
+
+document.querySelectorAll("[data-body]").forEach((btn) => {
+  btn.addEventListener("click", () => {
+    config.bodyMode = btn.dataset.body;
+    syncUI();
+  });
+});
+
+document.getElementById("drop-test-btn").addEventListener("click", () => {
+  bench.dropY = 0.42;
+  bench.dropVel = -0.05;
+});
+
+document.getElementById("spin-toggle-btn").addEventListener("click", (e) => {
+  camera.autoOrbit = !camera.autoOrbit;
+  e.currentTarget.textContent = `Auto-Orbit: ${camera.autoOrbit ? "On" : "Off"}`;
+});
+
+// Range slider sync helper (Modern Web Guidance --control-value / --attr-min / --attr-max)
+function bindRange(id, onValue) {
+  const el = document.getElementById(id);
+  const sync = () => {
+    el.style.setProperty("--attr-min", el.min || 0);
+    el.style.setProperty("--attr-max", el.max || 100);
+    el.style.setProperty("--control-value", el.value);
+  };
+  el.addEventListener("input", () => {
+    sync();
+    onValue(Number(el.value));
+  });
+  sync();
+  return { el, sync };
+}
+
+const benchSteerRng = bindRange("bench-steer", (v) => { bench.steerDeg = v; });
+const benchThrottleRng = bindRange("bench-throttle", (v) => { bench.throttle = v; });
+const pinionRng = bindRange("rng-pinion", (v) => { config.pinion = v; syncUI(); });
+const spurRng = bindRange("rng-spur", (v) => { config.spur = v; syncUI(); });
+const rideRng = bindRange("rng-ride", (v) => { config.rideHeight = v; syncUI(); });
+const camberRng = bindRange("rng-camber", (v) => { config.camber = v; syncUI(); });
+
+// Tabs
+document.querySelectorAll("[data-tab]").forEach((btn) => {
+  btn.addEventListener("click", () => {
+    const tab = btn.dataset.tab;
+    document.querySelectorAll("[data-tab]").forEach((b) => b.setAttribute("aria-selected", b === btn ? "true" : "false"));
+    document.querySelectorAll("[data-panel]").forEach((p) => { p.hidden = p.dataset.panel !== tab; });
+  });
+});
+
+// Build option grids
+function renderOptions(containerId, items, currentVal, onSelect, formatMeta, formatPrice) {
+  const el = document.getElementById(containerId);
+  el.innerHTML = items.map((item) => `
+    <button type="button" class="opt-card" data-val="${esc(item.id)}" aria-pressed="${item.id === currentVal ? "true" : "false"}">
+      <span class="opt-title">
+        <span>${esc(item.name)}</span>
+        <span class="opt-price">${esc(formatPrice(item))}</span>
+      </span>
+      <span class="opt-meta">${esc(formatMeta(item))}</span>
+    </button>
+  `).join("");
+  el.querySelectorAll("button").forEach((b) => {
+    b.addEventListener("click", () => onSelect(b.dataset.val));
+  });
+}
+
+function renderSwatches(containerId, items, currentVal, onSelect) {
+  const el = document.getElementById(containerId);
+  el.innerHTML = items.map((c) => `
+    <button type="button" class="swatch" data-val="${esc(c.id)}" title="${esc(c.name)}" aria-label="${esc(c.name)}" aria-pressed="${c.id === currentVal ? "true" : "false"}" style="background:${esc(c.hex)}"></button>
+  `).join("");
+  el.querySelectorAll("button").forEach((b) => {
+    b.addEventListener("click", () => onSelect(b.dataset.val));
+  });
+}
+
+// Presets bar
+const presetBar = document.getElementById("preset-bar");
+presetBar.innerHTML = PRESET_BUILDS.map((pr, idx) => `<button type="button" class="btn small" data-preset="${idx}">${esc(PLATFORMS[pr.config.platform].short)}</button>`).join("");
+presetBar.querySelectorAll("button").forEach((b) => {
+  b.addEventListener("click", () => {
+    config = { ...PRESET_BUILDS[Number(b.dataset.preset)].config };
+    bench.dropY = 0.22;
+    syncUI();
+  });
+});
+
+document.getElementById("chk-leds").addEventListener("change", (e) => {
+  config.leds = e.currentTarget.checked;
+  syncUI();
+});
+
+document.getElementById("random-build-btn").addEventListener("click", () => {
+  const pick = (arr) => arr[Math.floor(Math.random() * arr.length)];
+  const p = pick(Object.values(PLATFORMS));
+  config = {
+    platform: p.id,
+    chassis: pick(Object.keys(CHASSIS_MATERIALS)),
+    drivetrain: p.id === "buggy" ? "2wd-rwd" : pick(["4wd-shaft", "4wd-belt"]),
+    motor: pick(Object.keys(MOTORS)),
+    battery: pick(["lipo2s", "lipo3s"]),
+    pinion: 16 + Math.floor(Math.random() * 14),
+    spur: 74 + Math.floor(Math.random() * 14),
+    tire: p.defaultTire,
+    wheel: pick(Object.keys(WHEELS)),
+    wing: pick(Object.keys(WINGS)),
+    spring: pick(Object.keys(SPRINGS)),
+    rideHeight: p.defaultRideHeight,
+    camber: -1.5,
+    paint: pick(PAINT_COLORS).id,
+    finish: pick(["gloss", "matte", "metallic"]),
+    livery: pick(["solid", "stripes", "two-tone", "hood"]),
+    anodized: pick(ANODIZED_COLORS).id,
+    leds: Math.random() > 0.3,
+    bodyMode: "solid",
+  };
+  bench.dropY = 0.25;
+  syncUI();
+});
+
+function syncUI() {
+  renderOptions("opt-platform", Object.values(PLATFORMS), config.platform, (val) => {
+    const p = PLATFORMS[val];
+    config.platform = val;
+    config.drivetrain = p.defaultDrivetrain;
+    config.tire = p.defaultTire;
+    config.wheel = p.defaultWheel;
+    config.wing = p.defaultWing;
+    config.rideHeight = p.defaultRideHeight;
+    config.pinion = p.defaultPinion;
+    config.spur = p.defaultSpur;
+    bench.dropY = 0.24;
+    syncUI();
+  }, (p) => `WB ${p.wheelbase}mm · Track ${p.track}mm`, (p) => `$${p.basePrice}`);
+
+  renderOptions("opt-chassis", Object.values(CHASSIS_MATERIALS), config.chassis, (val) => {
+    config.chassis = val; syncUI();
+  }, (c) => c.weight === 0 ? "Standard weight" : `${c.weight > 0 ? "+" : ""}${c.weight}g vs composite`, (c) => c.price ? `+$${c.price}` : "Included");
+
+  renderOptions("opt-drivetrain", Object.values(DRIVETRAINS), config.drivetrain, (val) => {
+    config.drivetrain = val; syncUI();
+  }, (d) => `${Math.round(d.eff * 100)}% eff · +${d.weight}g`, (d) => d.price ? `+$${d.price}` : "Included");
+
+  renderOptions("opt-motor", Object.values(MOTORS), config.motor, (val) => {
+    config.motor = val; syncUI();
+  }, (m) => `${m.kv}KV · ${m.watts}W · Max ${m.maxCells}S`, (m) => `$${m.price}`);
+
+  renderOptions("opt-battery", Object.values(BATTERIES), config.battery, (val) => {
+    config.battery = val; syncUI();
+  }, (b) => `${b.volts}V · ${b.mah}mAh · ${b.weight}g`, (b) => `$${b.price}`);
+
+  renderOptions("opt-tire", Object.values(TIRES), config.tire, (val) => {
+    config.tire = val; syncUI();
+  }, (t) => `${t.grip} · ${t.diameterMm}mm`, (t) => `$${t.price}`);
+
+  renderOptions("opt-wheel", Object.values(WHEELS), config.wheel, (val) => {
+    config.wheel = val; syncUI();
+  }, () => "12mm Hex · 4-Pack", (w) => `$${w.price}`);
+
+  renderOptions("opt-spring", Object.values(SPRINGS), config.spring, (val) => {
+    config.spring = val;
+    bench.dropY = 0.28;
+    syncUI();
+  }, (s) => `Rate ${s.stiffness}x`, () => "Included");
+
+  renderOptions("opt-finish", [
+    { id: "gloss", name: "Gloss Clearcoat", desc: "High specular sheen" },
+    { id: "metallic", name: "Metallic Pearl", desc: "Deep flake luster" },
+    { id: "matte", name: "Satin Matte", desc: "Stealth race finish" },
+  ], config.finish, (val) => { config.finish = val; syncUI(); }, (f) => f.desc, () => "Included");
+
+  renderOptions("opt-livery", [
+    { id: "solid", name: "Clean Solid", desc: "Single color shell" },
+    { id: "stripes", name: "Racing Stripes", desc: "Center track stripes" },
+    { id: "two-tone", name: "Two-Tone Cabin", desc: "Contrast roof & cabin" },
+    { id: "hood", name: "Carbon Hood", desc: "Exposed weave hood" },
+  ], config.livery, (val) => { config.livery = val; syncUI(); }, (l) => l.desc, () => "Included");
+
+  renderOptions("opt-wing", Object.values(WINGS), config.wing, (val) => {
+    config.wing = val; syncUI();
+  }, () => "Rear / Roof Aero", (w) => w.price ? `+$${w.price}` : "Included");
+
+  renderSwatches("opt-paint", PAINT_COLORS, config.paint, (val) => { config.paint = val; syncUI(); });
+  renderSwatches("opt-anodized", ANODIZED_COLORS, config.anodized, (val) => { config.anodized = val; syncUI(); });
+
+  // Sliders & toggles
+  pinionRng.el.value = String(config.pinion); pinionRng.sync();
+  pinionRng.el.setAttribute("aria-valuetext", `${config.pinion} teeth`);
+  document.getElementById("val-pinion").textContent = `${config.pinion}T`;
+
+  spurRng.el.value = String(config.spur); spurRng.sync();
+  spurRng.el.setAttribute("aria-valuetext", `${config.spur} teeth`);
+  document.getElementById("val-spur").textContent = `${config.spur}T`;
+
+  rideRng.el.value = String(config.rideHeight); rideRng.sync();
+  rideRng.el.setAttribute("aria-valuetext", `${config.rideHeight} millimeters`);
+  document.getElementById("val-ride").textContent = `${config.rideHeight} mm`;
+
+  camberRng.el.value = String(config.camber); camberRng.sync();
+  camberRng.el.setAttribute("aria-valuetext", `${config.camber} degrees`);
+  document.getElementById("val-camber").textContent = `${config.camber.toFixed(1)}°`;
+
+  document.getElementById("chk-leds").checked = config.leds;
+  document.querySelectorAll("[data-body]").forEach((b) => b.classList.toggle("active", b.dataset.body === config.bodyMode));
+
+  // Update Telemetry
+  const tel = computeTelemetry(config);
+  document.getElementById("m-speed").textContent = `${tel.topSpeedMph} mph`;
+  document.getElementById("m-speed-kmh").textContent = `${tel.topSpeedKmh} km/h`;
+  document.getElementById("m-accel").textContent = `${tel.zeroTo30}s`;
+  document.getElementById("m-pwr").textContent = `${tel.powerToWeight} W/kg`;
+  document.getElementById("m-runtime").textContent = `${tel.runtimeMin} min`;
+  document.getElementById("m-weight").textContent = `${tel.weightG} g`;
+  document.getElementById("m-wheelbase").textContent = `WB ${tel.wheelbaseMm} mm`;
+  document.getElementById("m-fdr").textContent = `${tel.fdr}:1`;
+  document.getElementById("m-rpm").textContent = `${tel.motorRpm.toLocaleString()} RPM`;
+  document.getElementById("m-clear").textContent = `${tel.clearanceMm} mm`;
+  document.getElementById("m-track").textContent = `Track ${tel.trackMm} mm`;
+  document.getElementById("total-price").textContent = `$${tel.totalPrice}`;
+  document.getElementById("garage-count").textContent = String(garage.length);
+
+  const warnBox = document.getElementById("warnings-box");
+  warnBox.innerHTML = tel.warnings.map((w) => `<div class="warning-pill">⚠ ${esc(w)}</div>`).join("");
+}
+
+// ---------- Dialogs: BOM & Garage ----------
+const bomDialog = document.getElementById("bom-dialog");
+const garageDialog = document.getElementById("garage-dialog");
+
+function openBomDialog() {
+  const tel = computeTelemetry(config);
+  const p = PLATFORMS[config.platform];
+  const ch = CHASSIS_MATERIALS[config.chassis];
+  const dr = DRIVETRAINS[config.drivetrain];
+  const m = MOTORS[config.motor];
+  const bat = BATTERIES[config.battery];
+  const t = TIRES[config.tire];
+  const w = WHEELS[config.wheel];
+  const wg = WINGS[config.wing];
+  const paint = PAINT_COLORS.find((c) => c.id === config.paint);
+
+  const rows = [
+    ["1/10 Platform Kit", p.name, `$${p.basePrice}`],
+    ["Chassis Deck", ch.name, ch.price ? `$${ch.price}` : "Included"],
+    ["Drivetrain", dr.name, dr.price ? `$${dr.price}` : "Included"],
+    ["Motor & ESC", m.name, `$${m.price}`],
+    ["Battery Pack", bat.name, `$${bat.price}`],
+    ["Gearing", `${config.pinion}T Pinion / ${config.spur}T Spur (FDR ${tel.fdr}:1)`, "Included"],
+    ["Tires & Wheels", `${t.name} + ${w.name}`, `$${t.price + w.price}`],
+    ["Suspension", `${SPRINGS[config.spring].name} · ${config.rideHeight}mm · ${config.camber}° camber`, "Included"],
+    ["Body & Aero", `${paint?.name} (${config.finish}, ${config.livery}) + ${wg.name}`, wg.price ? `$${wg.price}` : "Included"],
+    ["Lighting", config.leds ? "LED Headlights & Taillights Kit" : "None", config.leds ? "$24" : "$0"],
+  ];
+
+  document.getElementById("bom-tbody").innerHTML = rows.map(([k, v, pr]) => `
+    <tr><td><strong>${esc(k)}</strong></td><td>${esc(v)}</td><td>${esc(pr)}</td></tr>
+  `).join("") + `
+    <tr><td colspan="2"><strong>Total (${tel.weightG}g · Est. ${tel.topSpeedMph} mph)</strong></td><td><strong>$${tel.totalPrice}</strong></td></tr>
+  `;
+  document.getElementById("save-status").textContent = "";
+  bomDialog.showModal();
+}
+
+document.getElementById("open-bom-btn").addEventListener("click", openBomDialog);
+document.getElementById("quick-save-btn").addEventListener("click", openBomDialog);
+
+document.getElementById("copy-json-btn").addEventListener("click", async () => {
+  const payload = JSON.stringify({ config, telemetry: computeTelemetry(config) }, null, 2);
+  const status = document.getElementById("save-status");
+  try {
+    if (navigator.clipboard?.writeText) {
+      await navigator.clipboard.writeText(payload);
+      status.textContent = "Copied 1/10 RC build spec JSON to clipboard.";
+      return;
+    }
+  } catch {}
+  status.textContent = "Clipboard restricted in sandbox — use Save to Garage to persist.";
+});
+
+document.getElementById("save-build-form").addEventListener("submit", async (e) => {
+  e.preventDefault();
+  const name = document.getElementById("build-name-input").value.trim();
+  const status = document.getElementById("save-status");
+  if (!name) return;
+  const res = await fetch("api/builds", {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ name, config }),
+  });
+  if (!res.ok) {
+    status.textContent = "Could not save build.";
+    return;
+  }
+  const data = await res.json();
+  garage = data.garage ?? garage;
+  document.getElementById("garage-count").textContent = String(garage.length);
+  document.getElementById("build-name-input").value = "";
+  status.textContent = `Saved "${name}" to the Community Garage!`;
+});
+
+function renderGarageDialog() {
+  const list = document.getElementById("garage-list");
+  if (!garage.length) {
+    list.innerHTML = `<p style="color:var(--muted);font-size:.86rem">No custom builds saved yet. Configure a rig and click "Save Build" to add it here!</p>`;
+    return;
+  }
+  list.innerHTML = garage.map((b, idx) => {
+    const tel = computeTelemetry(b.config);
+    return `
+      <div class="garage-item">
+        <div>
+          <strong>${esc(b.name)}</strong>
+          <div style="font-size:.76rem;color:var(--muted)">
+            ${esc(PLATFORMS[b.config.platform].name)} · ${esc(MOTORS[b.config.motor].name)} · ${tel.topSpeedMph} mph · $${tel.totalPrice}
+          </div>
+        </div>
+        <button type="button" class="btn small primary" data-load-idx="${idx}">Load in 3D</button>
+      </div>
+    `;
+  }).join("");
+  list.querySelectorAll("[data-load-idx]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      config = { ...garage[Number(btn.dataset.loadIdx)].config };
+      bench.dropY = 0.25;
+      syncUI();
+      garageDialog.close();
+    });
+  });
+}
+
+document.getElementById("open-garage-btn").addEventListener("click", () => {
+  renderGarageDialog();
+  garageDialog.showModal();
+});
+
+// Fallback light-dismiss for browsers without <dialog closedby="any">
+if (!("closedBy" in HTMLDialogElement.prototype)) {
+  const outside = (e, d) => {
+    const r = d.getBoundingClientRect();
+    return e.clientX < r.left || e.clientX > r.right || e.clientY < r.top || e.clientY > r.bottom;
+  };
+  for (const dialog of document.querySelectorAll('dialog[closedby="any"]')) {
+    let pressedOutside = false;
+    dialog.addEventListener("pointerdown", (e) => { pressedOutside = outside(e, dialog); });
+    dialog.addEventListener("pointerup", (e) => { if (pressedOutside && outside(e, dialog)) dialog.close(); });
+  }
+}
+
+// Start
+syncUI();
+requestAnimationFrame(render3D);

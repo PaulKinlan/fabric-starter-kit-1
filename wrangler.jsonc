@@ -1,0 +1,25 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "fabric-starter-kit-1",
+  "main": "kernel/worker.ts",
+  "compatibility_date": "2026-12-01",
+  "workers_dev": true,
+  // Branch previews would run a branch's kernel, with its bindings, for anyone with the address. Forks run inside the app instead.
+  "preview_urls": false,
+  // Copies the repository's own files into the Worker, so that it can publish them.
+  "build": { "command": "node scripts/bundle-source.mjs", "watch_dir": ["app", "kernel/browser"] },
+  // Optional runtime overrides — omitted here so Deploy to Cloudflare only asks for SETUP_CODE.
+  // Safe built-in defaults apply automatically:
+  //   APP_SANDBOX: "on" ("off" lets merged app code act as the owner; see AGENTS.md)
+  //   AGENTS_MAY_PUBLISH: "no" ("yes" lets the owner's agents merge, publish, undo, and run strangers' forks)
+  //   REQUIRE_ACCOUNT_TO_PUBLISH: "yes" ("no" allows anonymous server forks/PRs)
+  //   REPORTS: "on" ("off" stops error, crash, and speed reports)
+  //   PASSKEY_HOME / ADDRESSES: unset (only add later when attaching a custom domain so existing passkeys stay usable;
+  //     put the original hostname in PASSKEY_HOME and comma-separated extra hostnames in ADDRESSES)
+  // "vars": {},
+  // Runs the app's code, live and in forks. Needs the Workers Paid plan when deployed. `wrangler dev` is free.
+  "worker_loaders": [{ "binding": "LOADER" }],
+  "durable_objects": { "bindings": [{ "name": "KERNEL", "class_name": "Kernel" }] },
+  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["Kernel"] }],
+  "observability": { "enabled": true }
+}

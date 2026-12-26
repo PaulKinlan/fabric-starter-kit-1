@@ -1,0 +1,25 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light dark">
+  <title>A shared garden</title>
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <main>
+    <h1>A shared garden</h1>
+    <p>Anyone can plant something. Anyone can also change how this works.</p>
+    <form method="post" action="plant"><button>Plant something</button></form>
+    <p>{{last}}</p>
+    <ul aria-label="{{count}} plants">{{plants}}</ul>
+  </main>
+  <footer>
+    <a href="/_fabric/account">{{who}}</a>
+    <a href="/_fabric/try">Change this app</a>
+    <a href="/_fabric/changes">Changes and forks</a>
+    <a href="https://fabric.stevekrouse.com/protocol">The Fabric protocol</a>
+  </footer>
+</body>
+</html>

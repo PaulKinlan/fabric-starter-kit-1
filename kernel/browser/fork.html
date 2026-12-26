@@ -1,0 +1,117 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<title>A fork</title>
+<style>html, body, iframe { margin: 0; width: 100%; height: 100%; border: 0; display: block }</style>
+<script type="module">
+// Runs a fork's server code and its pages, all in this frame. The server sends it with a Content-Security-Policy that gives it an origin
+// of its own and no network, so what runs here can't reach the site, its cookies or anything else.
+const frame = document.body.appendChild(document.createElement("iframe"));
+frame.title = "The fork's page";
+let app, store, mine, persistDraft = false, syncTimer = 0; // Someone who isn't signed in anywhere, so that an app with accounts can be tried.
+
+// The same `store` that the kernel gives the app, in memory (optionally synced to host IndexedDB via postMessage).
+const createStore = (initial = [], onChange = null) => {
+  const kept = new Map(Array.isArray(initial) ? initial : []);
+  return {
+    get: async (key) => structuredClone(kept.get(key)),
+    put: async (key, value) => { kept.set(key, structuredClone(value)); onChange?.(); },
+    delete: async (key) => { kept.delete(key); onChange?.(); },
+    list: async (prefix = "") => [...kept].filter(([key]) => key.startsWith(prefix)).sort(([a], [b]) => (a < b ? -1 : 1)).map(([key, value]) => [key, structuredClone(value)]),
+    _entries: () => [...kept.entries()].map(([k, v]) => [k, structuredClone(v)]),
+    _clear: () => { kept.clear(); },
+  };
+};
+const scheduleDraftSync = () => {
+  if (!persistDraft) return;
+  clearTimeout(syncTimer);
+  syncTimer = setTimeout(() => {
+    parent.postMessage({ draftSync: { store: store._entries(), mine: mine._entries() } }, "*");
+  }, 200);
+};
+
+// Each file becomes a module at a data: address, the ones it imports first.
+const load = (files) => {
+  const made = new Map(), busy = new Set();
+  const module = (path) => {
+    if (made.has(path)) return made.get(path);
+    if (!Object.hasOwn(files, path)) throw new Error(`There is no ${path}`);
+    if (busy.has(path)) throw new Error(`${path} imports itself through another file, which only works on the server`);
+    busy.add(path);
+    const code = path.endsWith(".js")
+      ? files[path].replace(/(\bfrom\s*|\bimport\s*\(?\s*)(["'])(\.{1,2}\/[^"']+)\2/g, (all, before, quote, to) => `${before}${quote}${module(new URL(to, `file:///${path}`).pathname.slice(1))}${quote}`)
+      : `export default ${JSON.stringify(files[path])}`;
+    const address = `data:text/javascript;charset=utf-8,${encodeURIComponent(code).replaceAll("'", "%27")}`;
+    made.set(path, address);
+    return address;
+  };
+  return import(module("app/index.js"));
+};
+
+// The site's real address, so that an app can show it. Nothing is asked there: the app answers.
+const ask = (path, options = {}) => app.fetch(new Request(new URL(path, location.origin), options), { store, user: { id: "you", name: "You" }, mine });
+const asData = async (response) => {
+  const bytes = new Uint8Array(await response.arrayBuffer());
+  return `data:${response.headers.get("content-type") ?? "text/plain"};base64,${btoa(Array.from(bytes, (byte) => String.fromCharCode(byte)).join(""))}`;
+};
+
+// What a page needs to send its links, forms and fetch() calls here, since there is no server behind it.
+const inPage = `(() => {
+  const problem = (error) => parent.postMessage({ problem: String(error?.message ?? error) }, "*");
+  addEventListener("error", ({ target, message }) => problem(target instanceof Element ? target.localName + " didn't load: " + (target.src ?? target.href ?? "").slice(0, 200) : message), true);
+  addEventListener("unhandledrejection", ({ reason }) => problem(reason));
+  const ask = (message) => new Promise((resolve) => { const { port1, port2 } = new MessageChannel(); port1.onmessage = ({ data }) => resolve(data); parent.postMessage(message, "*", [port2]); });
+  const here = (address) => address !== null && !/^([a-z][a-z0-9+.-]*:|\\/|#)/i.test(address);
+  addEventListener("click", (event) => { const link = event.target.closest?.("a[href]"); if (!link || event.defaultPrevented) return; const to = link.getAttribute("href"); if (!to || to.startsWith("#")) return; if (/^https?:\/\//i.test(to)) { event.preventDefault(); window.open(to, "_blank", "noopener,noreferrer"); return; } event.preventDefault(); if (here(to)) ask({ go: to, method: "GET" }); });
+  addEventListener("submit", (event) => { if (event.defaultPrevented) return; event.preventDefault(); const form = event.target, fields = new URLSearchParams(new FormData(form, event.submitter)).toString(), to = form.getAttribute("action") ?? ""; if (!here(to || "./")) return;
+    if (form.method === "post") ask({ go: to, method: "POST", body: fields, type: "application/x-www-form-urlencoded" }); else ask({ go: to.split("?")[0] + "?" + fields, method: "GET" }); });
+  window.fetch = async (to, { method = "GET", body, headers } = {}) => { const { status, bytes, type } = await ask({ fetch: String(to), method, body: body === undefined ? undefined : await new Response(body).text(), type: new Headers(headers).get("content-type") ?? "text/plain" }); return new Response(status === 204 ? null : bytes, { status, headers: { "content-type": type } }); };
+})()`;
+
+const visit = async (path, options) => {
+  let response = await ask(path, options);
+  for (let more = 5; more && response.status >= 300 && response.status < 400 && response.headers.has("location"); more--) response = await ask(response.headers.get("location"));
+  if (!/html/.test(response.headers.get("content-type"))) return void (frame.srcdoc = `<pre>${(await response.text()).replace(/[&<]/g, (c) => `&#${c.charCodeAt()};`)}</pre>`);
+  const page = new DOMParser().parseFromString(await response.text(), "text/html");
+  for (const element of page.querySelectorAll("link[rel=stylesheet][href], script[src], img[src]")) {
+    const name = element.hasAttribute("href") ? "href" : "src", to = element.getAttribute(name);
+    if (!/^([a-z][a-z0-9+.-]*:|\/)/i.test(to)) element.setAttribute(name, await asData(await ask(to)));
+  }
+  page.head.prepend(Object.assign(page.createElement("script"), { textContent: inPage }));
+  frame.srcdoc = `<!doctype html>${page.documentElement.outerHTML}`;
+};
+
+const problem = (error) => parent.postMessage({ problem: String(error?.message ?? error).slice(0, 500) }, "*");
+addEventListener("error", ({ message }) => problem(message));
+addEventListener("unhandledrejection", ({ reason }) => problem(reason));
+const log = console.error;
+console.error = (...values) => { log(...values); problem(values.map((value) => value?.message ?? String(value)).join(" ")); };
+let lastSeedData = {};
+addEventListener("message", async ({ source, data, ports: [port] }) => {
+  try {
+    if (source === parent && data.files) {
+      persistDraft = Boolean(data.persist);
+      lastSeedData = data.data ?? {};
+      const hasDraft = Boolean(data.draft && ((data.draft.store?.length ?? 0) > 0 || (data.draft.mine?.length ?? 0) > 0));
+      store = createStore(hasDraft ? data.draft.store : [], scheduleDraftSync);
+      mine = createStore(hasDraft ? data.draft.mine : [], scheduleDraftSync);
+      ({ default: app } = await load(data.files));
+      if (!hasDraft) await app.seed?.(lastSeedData, { store });
+      await visit("");
+    } else if (source === parent && data.resetDraft && app) {
+      store._clear();
+      mine._clear();
+      await app.seed?.(lastSeedData, { store });
+      await visit("");
+    } else if (source === frame.contentWindow && typeof data?.problem === "string") problem(data.problem);
+    else if (source === frame.contentWindow && app) {
+      const options = { method: data.method, ...(data.body !== undefined && data.method !== "GET" && { body: data.body, headers: { "content-type": data.type } }) };
+      if (typeof data.go === "string") return void await visit(data.go, options);
+      const response = await ask(data.fetch, options);
+      port.postMessage({ status: response.status, bytes: await response.arrayBuffer(), type: response.headers.get("content-type") ?? "text/plain" });
+    }
+  } catch (error) { problem(error); }
+});
+parent.postMessage("ready", "*");
+</script>
+</html>

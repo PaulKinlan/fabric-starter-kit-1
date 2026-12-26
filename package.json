@@ -1,0 +1,37 @@
+{
+  "name": "fabric-starter-kit-1",
+  "version": "0.1.0",
+  "private": true,
+  "license": "Apache-2.0",
+  "type": "module",
+  "bin": {
+    "fabric-check": "./scripts/validate.mjs"
+  },
+  "scripts": {
+    "dev": "wrangler dev",
+    "deploy": "wrangler deploy",
+    "bundle": "node scripts/bundle-source.mjs",
+    "types": "wrangler types",
+    "typecheck": "npm run bundle && tsc --noEmit",
+    "test": "node --test tests/*.test.mjs",
+    "validate": "node scripts/validate.mjs",
+    "validate:app": "node scripts/validate-app.mjs",
+    "validate:site": "node scripts/check-site.mjs",
+    "check": "node scripts/check-site.mjs",
+    "claim": "node scripts/claim.mjs"
+  },
+  "cloudflare": {
+    "bindings": {
+      "SETUP_CODE": {
+        "description": "One-time owner setup passphrase (at least 12 characters). Paste any random string here (or copy the generated code from /_fabric/fork), then enter it once at /_fabric/admin after deploy to create your owner passkey."
+      }
+    }
+  },
+  "dependencies": {
+    "@simplewebauthn/server": "^14.2.1"
+  },
+  "devDependencies": {
+    "typescript": "^5.9.3",
+    "wrangler": "^4.177.0"
+  }
+}
